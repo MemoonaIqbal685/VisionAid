@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Vision Aid - Currency Recognition</title>
+<style>
+  :root { --bg:#101410; --panel:#1b221b; --ink:#f4f7f0; --muted:#a8b3a2; --accent:#8fd14f; --warn:#f2a65a; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--ink); }
+  header { padding:16px 18px 8px; }
+  h1 { margin:0; font-size:1.35rem; }
+  header p { margin:4px 0 0; color:var(--muted); font-size:.92rem; }
+  main { max-width:640px; margin:0 auto; padding:8px 14px 28px; }
+  .stage { position:relative; background:#000; border-radius:14px; overflow:hidden; aspect-ratio:4/3; }
+  video, #preview { width:100%; height:100%; object-fit:cover; display:block; }
+  #preview { display:none; }
+  .hint { position:absolute; inset:auto 0 0 0; padding:8px 12px; background:rgba(0,0,0,.55); font-size:.85rem; color:#dfe6da; }
+  button, .filebtn { font:inherit; border:0; border-radius:14px; cursor:pointer; }
+  #read { width:100%; margin-top:14px; padding:22px; font-size:1.35rem; font-weight:700; background:var(--accent); color:#10200a; }
+  #read:disabled { opacity:.5; cursor:wait; }
+  .row { display:flex; gap:10px; margin-top:12px; flex-wrap:wrap; }
+  .row > * { flex:1 1 140px; }
+  .filebtn, select { display:block; text-align:center; padding:14px; background:var(--panel); color:var(--ink); border:1px solid #2f3a2f; border-radius:14px; font:inherit; }
+  #result { margin-top:16px; padding:18px; border-radius:14px; background:var(--panel); min-height:84px; }
+  #result .big { font-size:1.9rem; font-weight:800; }
+  #result .small { color:var(--muted); margin-top:4px; font-size:.9rem; }
+  #result.bad .big { color:var(--warn); }
+  footer { color:var(--muted); font-size:.8rem; text-align:center; padding:0 14px 24px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Vision Aid: Currency Recognition</h1>
+  <p>Point the camera at a Pakistani banknote and tap the green button. The value is spoken aloud.</p>
+</header>
+<main>
+  <div class="stage" id="stage">
+    <video id="video" playsinline muted autoplay></video>
+    <img id="preview" alt="Selected photo of a note">
+    <div class="hint" id="hint">Loading the model…</div>
+  </div>
+
+  <button id="read" disabled aria-label="Read the note">Loading…</button>
+
+  <div class="row">
+    <label class="filebtn">Choose a photo instead
+      <input type="file" id="file" accept="image/*" capture="environment" hidden>
+    </label>
+    <select id="lang" aria-label="Voice language">
+      <option value="ur">Voice: Urdu</option>
+      <option value="en">Voice: English</option>
+    </select>
+  </div>
+
+  <div id="result" aria-live="assertive"><div class="big">&nbsp;</div><div class="small">Result will appear here.</div></div>
+</main>
+<footer>Vision Aid FYP, Department of Computer Science, The University of Faisalabad.<br>
+Model: MobileNetV2 CNN (99.8% test accuracy). Runs on this device; no photo is uploaded.</footer>
+
+<script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/ort.min.js"></script>
+<script>
+const THRESHOLD = 0.8;   // below this the app says "not recognised" (same rule as the SRS)
+const URDU = { "10":"دس روپے", "20":"بیس روپے", "50":"پچاس روپے", "100":"سو روپے",
+               "500":"پانچ سو روپے", "1000":"ایک ہزار روپے", "5000":"پانچ ہزار روپے" };
+const NOT_FOUND = { en:"Note not recognised, please try again", ur:"نوٹ پہچانا نہیں گیا، دوبارہ کوشش کریں" };
+
+const $ = id => document.getElementById(id);
+const video = $("video"), preview = $("preview"), hint = $("hint"), btn = $("read"), result = $("result");
+let session, meta, inputName, cameraOn = false;
+
+ort.env.wasm.wasmPaths = "https://cdn.jsdelivr.net/npm/onnxruntime-web@1.20.1/dist/";
+
+async function loadModel() {
+  meta = await (await fetch("currency_labels.json")).json();
+  session = await ort.InferenceSession.create("currency_cnn.onnx", { executionProviders: ["wasm"] });
+  inputName = session.inputNames[0];
+}
+
+async function startCamera() {
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: "environment" } }, audio: false });
+    video.srcObject = stream; await video.play(); cameraOn = true;
+    hint.textContent = "Hold the note flat, fully inside the frame, in good light.";
+  } catch (e) {
+    cameraOn = false;
+    hint.textContent = "Camera not available. Use \u201cChoose a photo instead\u201d.";
+  }
+}
+
+// Same preprocessing as training: resize to 224x224, scale to 0..1, normalise with ImageNet mean/std, CHW.
+function toTensor(source, w, h, mirror) {
+  const s = meta.img_size, c = document.createElement("canvas");
+  c.width = s; c.height = s;
+  const ctx = c.getContext("2d");
+  if (mirror) { ctx.translate(s, 0); ctx.scale(-1, 1); }
+  ctx.drawImage(source, 0, 0, w, h, 0, 0, s, s);
+  const px = ctx.getImageData(0, 0, s, s).data, n = s * s, data = new Float32Array(3 * n);
+  for (let i = 0; i < n; i++) {
+    for (let ch = 0; ch < 3; ch++) data[ch * n + i] = (px[i * 4 + ch] / 255 - meta.mean[ch]) / meta.std[ch];
+  }
+  return new ort.Tensor("float32", data, [1, 3, s, s]);
+}
+
+async function probs(source, w, h, mirror) {
+  const out = await session.run({ [inputName]: toTensor(source, w, h, mirror) });
+  const z = out[session.outputNames[0]].data, m = Math.max(...z);
+  const e = Array.from(z, v => Math.exp(v - m)), sum = e.reduce((a, b) => a + b, 0);
+  return e.map(v => v / sum);
+}
+
+// Checks the mirrored image too, because some cameras mirror the picture.
+async function classify(source, w, h) {
+  const a = await probs(source, w, h, false), b = await probs(source, w, h, true);
+  const p = Math.max(...a) >= Math.max(...b) ? a : b;
+  const i = p.indexOf(Math.max(...p));
+  return { note: meta.classes[i], conf: p[i] };
+}
+
+function speak(text, lang) {
+  if (!("speechSynthesis" in window)) return;
+  speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(text);
+  const voices = speechSynthesis.getVoices();
+  const v = voices.find(v => v.lang && v.lang.toLowerCase().startsWith(lang));
+  if (v) u.voice = v;
+  u.lang = lang === "ur" ? "ur-PK" : "en-US";
+  u.rate = 0.95;
+  speechSynthesis.speak(u);
+}
+
+function show(note, conf) {
+  const lang = $("lang").value, ok = conf >= THRESHOLD;
+  const spoken = ok ? (lang === "ur" ? URDU[note] : `${note} rupees`) : NOT_FOUND[lang];
+  result.className = ok ? "" : "bad";
+  result.innerHTML = `<div class="big">${ok ? "Rs " + note : "Not recognised"}</div>
+    <div class="small">${ok ? spoken + " · " : "Try again with the whole note in view · "}confidence ${conf.toFixed(2)}</div>`;
+  speak(spoken, lang);
+}
+
+async function readFromCamera() {
+  if (!cameraOn || !video.videoWidth) { $("file").click(); return; }
+  btn.disabled = true; btn.textContent = "Reading…";
+  const r = await classify(video, video.videoWidth, video.videoHeight);
+  show(r.note, r.conf);
+  btn.disabled = false; btn.textContent = "Read note";
+}
+
+$("file").addEventListener("change", e => {
+  const f = e.target.files[0]; if (!f) return;
+  const img = new Image();
+  img.onload = async () => {
+    preview.src = img.src; preview.style.display = "block"; video.style.display = "none";
+    hint.textContent = "Photo selected. Tap the green button to use the camera again.";
+    const r = await classify(img, img.naturalWidth, img.naturalHeight);
+    show(r.note, r.conf);
+  };
+  img.src = URL.createObjectURL(f);
+});
+
+btn.addEventListener("click", () => {
+  if (preview.style.display === "block") { preview.style.display = "none"; video.style.display = "block"; }
+  readFromCamera();
+});
+$("stage").addEventListener("click", readFromCamera);   // tapping the picture also reads the note
+if ("speechSynthesis" in window) speechSynthesis.onvoiceschanged = () => speechSynthesis.getVoices();
+
+(async () => {
+  try {
+    await loadModel();
+    await startCamera();
+    btn.disabled = false; btn.textContent = "Read note";
+    if (!cameraOn) btn.textContent = "Take a photo";
+  } catch (e) {
+    hint.textContent = "Could not load the model: " + e.message;
+    btn.textContent = "Model failed to load";
+  }
+})();
+</script>
+</body>
+</html>

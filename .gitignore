@@ -1,0 +1,23 @@
+# datasets and large training files (download from Roboflow instead)
+*.zip
+datasets/
+currency_yolo/
+currency_cls/
+*.pt
+*.pth
+
+# secrets
+.env
+*api_key*
+
+# Python / notebooks
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+venv/
+.venv/
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini

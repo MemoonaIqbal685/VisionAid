@@ -1,0 +1,1 @@
+PUT currency_cnn.onnx AND currency_labels.json (from Colab) IN THIS FOLDER
