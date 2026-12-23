@@ -1,0 +1,92 @@
+name: Vision Aid CI/CD
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and Validate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Verify Required Files
+        run: |
+          test -f web/index.html
+          test -f app/currency_cnn.onnx
+          test -f app/currency_labels.json
+          echo "All required files found"
+
+      - name: Validate HTML Structure
+        run: |
+          grep -qi "<html" web/index.html
+          grep -qi "</html>" web/index.html
+          echo "Basic HTML structure is valid"
+
+      - name: Validate Labels File
+        run: |
+          python3 -c "import json; m = json.load(open('app/currency_labels.json')); assert len(m['classes']) == 7; print('Labels:', m['classes'])"
+
+  test:
+    name: Run Model and Website Tests
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Dependencies
+        run: pip install onnxruntime numpy pillow pytest
+
+      - name: Test the CNN Model
+        run: pytest -v tests/
+
+      - name: Test Required Website Content
+        run: |
+          grep -qi "Vision Aid" web/index.html
+          grep -qi "Currency Recognition" web/index.html
+          echo "All content tests passed"
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: test
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Prepare Website Files
+        run: |
+          mkdir -p _site
+          cp web/index.html _site/
+          cp app/currency_cnn.onnx app/currency_labels.json _site/
+          ls -la _site
+
+      - name: Upload Website
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+      - name: Deploy Website
+        id: deployment
+        uses: actions/deploy-pages@v4
